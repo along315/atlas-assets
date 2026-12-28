@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, undefer
 
 from .asset_ai import SENSITIVE, index_values
+from .asset_config import production, reported_model
 from .asset_media import sanitize_media, transcode
 from .asset_models import Asset, AssetRevision, AssetSource, utc_now, uuid_text
 from .asset_search import media_url, seconds
@@ -90,6 +91,29 @@ class Split(Revision):
     segments: list[Segment] = Field(min_length=1, max_length=32)
 
 
+class AutoSplit(Revision):
+    """控制字幕或语音分段的目标长度与预演、正式执行选择。"""
+
+    captions: str | None = Field(default=None, min_length=1, max_length=500000)
+    target_sec: int = Field(default=30, ge=5, le=600, strict=True)
+    apply: bool = Field(default=False, strict=True)
+
+
+class EnhanceRequest(Revision):
+    """指定单条处理方式及是否强制重跑相同增强。"""
+
+    method: Literal["default", "ocr", "vision", "transcribe"] = "default"
+    force: bool = Field(default=False, strict=True)
+
+
+class Rescan(Body):
+    """声明有界批处理，整批预查本店有效记录后再逐条提交。"""
+
+    ids: list[Annotated[str, Field(min_length=1, max_length=36)]] = Field(min_length=1, max_length=16)
+    method: Literal["reindex", "default", "ocr", "vision", "transcribe"] = "reindex"
+    force: bool = Field(default=False, strict=True)
+
+
 def check_safe(*values: str) -> None:
     """校验多个 str 文本，无返回，含敏感内容或外链抛 HTTPException 且不回显原文。"""
     if any(SENSITIVE.search(unicodedata.normalize("NFKC", value)) for value in values):
@@ -109,7 +133,7 @@ def validate_fields(fields: dict) -> dict:
 
 def editorial(item: Asset) -> dict:
     """取 item（Asset）的人工字段快照，返回 dict，不包含增强、审核或租约，无预期异常。"""
-    return {key: getattr(item, key) for key in MANUAL_KEYS}
+    return {key: getattr(item, key) for key in MANUAL_KEYS} | {"retrieval_text": item.manual_question or item.retrieval_text}
 
 
 def describe(item: Asset) -> dict:
@@ -119,6 +143,9 @@ def describe(item: Asset) -> dict:
         "enhanced_text", "enhancement_status", "enhancement_error", "enhancement_mode", "sync_status", "sync_error",
     )}
     data.update(editorial(item))
+    data.update(index_text=item.retrieval_text, index_model=item.model,
+                index_stage="enriched" if item.enhanced_text else "manual",
+                index_current=bool(item.manual_question and item.model == reported_model()))
     data.update(url=media_url(item, preview=True), start_sec=seconds(item.start_ms), end_sec=seconds(item.end_ms),
                 duration_sec=seconds(item.duration_ms), updated_at=item.updated_at.replace(tzinfo=timezone.utc).isoformat())
     # 崩溃后无后台驻留任务，过期租约应在工作台直接显示为可重试，不能永久卡在运行中。
@@ -200,7 +227,7 @@ def make_asset(source: AssetSource, fields: dict, start: int, end: int, cut: byt
         id=uuid_text(), shop_id=source.shop_id, source_id=source.id, source=source.source, external_id=source.external_id,
         kind=source.kind, start_ms=start, end_ms=end, duration_ms=source.duration_ms, generation=generation,
         mime="video/mp4" if cut else source.mime, media_size=len(cut) if cut else source.size, cut=cut,
-        **fields, **index_values(fields),
+        **(fields | index_values(fields)),
     )
 
 
@@ -220,6 +247,8 @@ def register(session: Session, me: Actor, source: str, external_id: str, fields:
     if (not re.fullmatch(r"[\w.-]{1,64}", source)
             or not re.fullmatch(r"[\w.:-]{1,200}", external_id) or ".." in external_id):
         raise HTTPException(422, "来源或外部编号无效，请使用无路径的稳定业务编号")
+    if production() and source.casefold() == "synthetic":
+        raise HTTPException(403, "生产环境禁止登记合成示例来源")
     fields = validate_fields(fields)
     fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False).encode())
     fingerprint.update(b"\0media:" + hashlib.sha256(data).digest() if data is not None else b"\0text")
@@ -255,8 +284,9 @@ def register(session: Session, me: Actor, source: str, external_id: str, fields:
     return item, True
 
 
-def apply_split(session: Session, me: Actor, item: Asset, body: Split) -> list[Asset]:
-    """按 Session、Actor、Asset 原片或有效片段、Split 清单原子重切，返回新片段列表，时间、编码或并发冲突抛 HTTPException。"""
+def apply_split(session: Session, me: Actor, item: Asset, body: Split,
+                expected_versions: list[tuple[str, int]] | None = None) -> list[Asset]:
+    """按 Session、Actor、Asset 原片或有效片段、Split 清单和可选 expected_versions（编号版本对列表）原子重切，返回新片段列表，时间、编码或并发冲突抛 HTTPException。"""
     if item.kind != "video":
         raise HTTPException(422, "只能对视频进行分段")
     windows = []
@@ -269,7 +299,9 @@ def apply_split(session: Session, me: Actor, item: Asset, body: Split) -> list[A
         windows.append((start, end, segment.title, segment.retrieval_text))
         previous = end
     current = active_segments(session, me.shop_id, item.source_id)
-    if windows == [(row.start_ms, row.end_ms, row.title, row.retrieval_text) for row in current]:
+    if expected_versions is not None and expected_versions != [(row.id, row.version) for row in current]:
+        raise HTTPException(409, "同源版本已更改，请重新生成分段建议")
+    if windows == [(row.start_ms, row.end_ms, row.title, row.manual_question or row.retrieval_text) for row in current]:
         return current
     if item.status == "retired" or item.version != body.version:
         raise HTTPException(409, "分段基准已改变，请重新读取同源片段")

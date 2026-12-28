@@ -6,6 +6,7 @@ type Load<T> = { key: string; data?: T; error?: string }
 
 /** 将异常安全转换为界面文本。参数 cause 为未知异常，返回中文提示字符串，不抛异常。 */
 export function failure(cause: unknown) {
+  if (cause instanceof DOMException && cause.name==="TimeoutError") return "等待服务超时，请刷新检查处理结果。"
   return cause instanceof Error ? cause.message : "操作未完成，请稍后重试。"
 }
 
@@ -21,7 +22,7 @@ export function useQuery<T>(path: string | null, epoch = 0) {
     /** 写入本次响应。参数 url 为同源路径字符串，返回空任务，失败转为错误状态。 */
     async function read(url: string) {
       try {
-        const data = await api<T>(url, {signal: controller.signal})
+        const data = await api<T>(url, {signal: AbortSignal.any([controller.signal, AbortSignal.timeout(90000)])})
         if (!controller.signal.aborted) setResult({key, data})
       } catch (cause) {
         if (!controller.signal.aborted) setResult({key, error: failure(cause)})

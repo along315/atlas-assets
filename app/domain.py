@@ -14,14 +14,16 @@ from starlette.types import Message
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from .asset_ai import ai_mode, embed, embedding_model, enhance_content, index_values, safe_text
+from .asset_ai import embed, enhance_content, index_values, safe_text
+from .asset_config import ai_mode, asr_backend, capabilities, embedding_model, production, reported_model
 from .asset_media import UPLOAD_LIMIT, byte_range
 from .asset_models import DIMENSIONS, Asset, AssetRevision, AssetSource, Kind, Status, uuid_text
 from .asset_search import retrieve
 from .asset_store import (
-    Edit, Review, Revision, Split, active_segments, apply_split, cas, check_safe, deny, describe, editorial,
+    AutoSplit, Edit, EnhanceRequest, Rescan, Review, Revision, Split, active_segments, apply_split, cas, check_safe, deny, describe, editorial,
     find_source, get_asset, register, reset_processing, validate_fields,
 )
+from .asset_timeline import read_captions, suggestions, transcribe
 from .core import Actor, actor, audit, db, peer, require
 
 logger = logging.getLogger("atlas.assets")
@@ -35,6 +37,7 @@ Phrase = Annotated[str, Query(min_length=1, max_length=500)]
 Product = Annotated[str, Query(pattern=r"^[\w.-]{1,80}$")]
 TopK = Annotated[int, Query(ge=1, le=100)]
 UPLOAD_SLOTS = BoundedSemaphore(2)
+RECOGNITION_SLOTS = BoundedSemaphore(2)
 IMPORT_SERVICES = {"atlas-studio": "P07", "P07": "P07", "atlas-clips": "P09", "P09": "P09"}
 READ_SERVICES = {"atlas-advisor", "atlas-harness", "P04", "P06"}
 SAMPLES = Path(__file__).resolve().parents[1] / "docs" / "samples"
@@ -65,6 +68,12 @@ def enforce_scope(request: Request, session: Store, me: Reader) -> None:
 router = APIRouter(dependencies=[Depends(enforce_scope)])
 
 
+@router.get("/assets-capabilities")
+def processing_capabilities(me: Staff) -> dict:
+    """按 me（Actor 管理身份）查看识别和索引部署状态，返回 dict，不执行模型调用，越权由依赖抛 HTTPException。"""
+    return capabilities()
+
+
 @router.get("/assets")
 def list_assets(request: Request, me: Staff, session: Store, q: str = Query("", max_length=200),
                 kind: Kind | None = None, status: Status | None = None, product_id: str | None = None,
@@ -86,7 +95,7 @@ def list_assets(request: Request, me: Staff, session: Store, q: str = Query("", 
     total = session.scalar(select(func.count()).select_from(Asset).where(*filters))
     rows = session.scalars(select(Asset).where(*filters).order_by(Asset.updated_at.desc(), Asset.id).offset(offset).limit(limit))
     return {"items": [describe(row) for row in rows], "counts": counts, "total": total,
-            "model": embedding_model(), "dimensions": DIMENSIONS, "mode": ai_mode()}
+            "model": reported_model(), "dimensions": DIMENSIONS, "mode": capabilities()["enhancement"]}
 
 
 def persist_upload(request: Request, session: Session, me: Actor, form: FormData) -> dict:
@@ -210,6 +219,8 @@ def review(asset_id: str, body: Review, request: Request, session: Store, me: Re
     changes = {**reset_processing(), "status": target, "version": item.version + 1, "review_note": body.note,
                "reviewer": me.name}
     if target == "approved":
+        if production() and item.source.casefold() == "synthetic":
+            raise HTTPException(403, "生产环境禁止发布合成示例")
         validate_fields(editorial(item))
         if item.model != embedding_model():
             changes.update(index_values(editorial(item), item.enhanced_text))
@@ -243,6 +254,8 @@ def media_response(asset_id: str, request: Request, session: Session, me: Actor,
     """按 asset_id（str）、Request、Session、Actor 和 preview（bool 预览）读取授权字节，返回 Response，越权或范围无效抛 HTTPException。"""
     conditions = [Asset.shop_id == me.shop_id, Asset.id == asset_id, Asset.kind != "text",
                   Asset.status != "retired" if preview else Asset.status == "approved"]
+    if not preview and production():
+        conditions.append(func.lower(Asset.source) != "synthetic")
     info = session.execute(select(Asset.media_size, Asset.mime, Asset.version).where(*conditions)).first()
     if not info:
         deny(session, me, "preview" if preview else "media", request.state.request_id)
@@ -282,9 +295,18 @@ def preview(asset_id: str, request: Request, session: Store, me: Staff) -> Respo
     return media_response(asset_id, request, session, me, True)
 
 
-def search_result(request: Request, session: Session, me: Actor, q: str, product_id: str, limit: int, action: str) -> dict:
+def search_result(request: Request, session: Session, me: Actor, q: str, product_id: str | None, limit: int, action: str) -> dict:
     """执行 Request 对应的查询。参数为 Session、Actor、问题和商品 str、条数 int、动作 str，返回 dict，输入、授权或模型异常抛 HTTPException。"""
     started = time.monotonic()
+    if len(request.query_params.getlist("product_id")) > 1 or (production() and "product_id" not in request.query_params):
+        raise HTTPException(422, "请明确提交唯一的关联商品编号")
+    if product_id is None:
+        # 兼容仅有一种商品的开发库。多商品时绝不猜测目标商品，空库也不会退化为全店查询。
+        available = session.scalars(select(Asset.product_id).where(
+            Asset.shop_id == me.shop_id, Asset.status == "approved").distinct().limit(2)).all()
+        if len(available) > 1:
+            raise HTTPException(422, "请指定当前要查询的商品编号")
+        product_id = available[0] if available else ""
     query = safe_text(q)
     if not query:
         raise HTTPException(422, "请输入不含敏感信息的检索问题")
@@ -304,29 +326,30 @@ def search_result(request: Request, session: Session, me: Actor, q: str, product
 
 
 @router.get("/search")
-def search(request: Request, session: Store, me: Reader, q: Phrase, product_id: Product = "TRAVEL-01", limit: TopK = 10) -> dict:
+def search(request: Request, session: Store, me: Reader, q: Phrase, product_id: Product | None = None, limit: TopK = 10) -> dict:
     """检索全部已批准候选。参数为 Request、Session、Actor、问题与商品 str、条数 int，返回 dict，授权或检索失败抛 HTTPException。"""
     return search_result(request, session, me, q, product_id, limit, "search")
 
 
 @router.get("/delivery")
-def delivery(request: Request, session: Store, me: Reader, q: Phrase, product_id: Product = "TRAVEL-01", limit: TopK = 10) -> dict:
+def delivery(request: Request, session: Store, me: Reader, q: Phrase, product_id: Product | None = None, limit: TopK = 10) -> dict:
     """按阈值投放。参数为 Request、Session、Actor、问题与商品 str、条数 int，返回 dict，授权或检索失败抛 HTTPException。"""
     return search_result(request, session, me, q, product_id, limit, "delivery")
 
 
 @router.get("/search/compare")
-def compare(request: Request, session: Store, me: Staff, q: Phrase, product_id: Product = "TRAVEL-01", limit: TopK = 10) -> dict:
+def compare(request: Request, session: Store, me: Staff, q: Phrase, product_id: Product | None = None, limit: TopK = 10) -> dict:
     """比较人工与增强排序。参数为 Request、Session、Actor、问题与商品 str、条数 int，返回 dict，授权或检索失败抛 HTTPException。"""
     return search_result(request, session, me, q, product_id, limit, "compare")
 
 
 def send_feedback(me: Actor, item: Asset) -> str:
     """投递 Actor 所属店铺的 Asset 已批准快照，返回 P02 的 str 回执，失败或响应非法抛 HTTPException。"""
-    check_safe(item.description, item.retrieval_text)
+    question = editorial(item)["retrieval_text"]
+    check_safe(item.description, question)
     result = peer("atlas-conversations", me, "POST", "/api/ingest", timeout=15, json={
         "source": "P08", "external_id": item.id, "version": item.version, "product_id": item.product_id,
-        "text": item.description, "question": item.retrieval_text,
+        "text": item.description, "question": question,
     })
     if not result.is_success:
         raise HTTPException(502, f"P02 回流返回 HTTP {result.status_code}，请检查下游配置后重试")
@@ -339,23 +362,34 @@ def send_feedback(me: Actor, item: Asset) -> str:
         raise HTTPException(502, "P02 未返回有效的待审回执") from None
 
 
-def process(item: Asset, session: Session, me: Actor, operation: str) -> dict:
-    """领取并执行 operation（str 增强或回流）。输入 Asset、Session、Actor，返回工作台 dict，租约或版本冲突抛 HTTPException，外部失败落库。"""
+def process(item: Asset, session: Session, me: Actor, operation: str, method: str = "default",
+            force: bool = False) -> dict:
+    """领取并执行 operation（str 增强或回流）。输入 Asset、Session、Actor、method（str 方式）与 force（bool 重扫），返回工作台 dict，租约或版本冲突抛 HTTPException，外部失败落库。"""
     syncing = operation == "sync"
+    if production() and item.source.casefold() == "synthetic":
+        raise HTTPException(403, "生产环境禁止处理或回流合成示例")
     if syncing and item.status != "approved":
         raise HTTPException(409, "只有已批准的素材可以回流")
     if syncing and item.sync_status == "sent":
         return describe(item)
-    mode = "" if syncing else ai_mode()
-    # 多模态识别只适用于有原片的素材，保留纯文本的本地主题词路径。
-    if item.kind == "text" and mode == "connected":
-        mode = "local"
-    if (not syncing and item.enhancement_status == "done" and item.enhancement_mode == mode
+    mode = "" if syncing else (ai_mode() if method == "default" else method)
+    if ((mode in {"ocr", "vision"} and item.kind != "image") or
+            (mode == "transcribe" and item.kind != "video")):
+        raise HTTPException(422, "选择的识别方式与素材类型不符")
+    if not syncing:
+        # 提前失败，避免在无可用索引的部署中白白发送图像或语音。
+        embedding_model()
+    if (not syncing and not force and item.enhancement_status == "done" and item.enhancement_mode == mode
             and item.model == embedding_model()):
         return describe(item)
     token = uuid_text()
     now = int(time.time())
-    changes = {"lease_token": token, "lease_until": now + 300,
+    # 本地逐窗转写可能慢于实时，按实际片段长度预留有上限的租约，超时后仍允许接管。
+    lease_seconds = 300
+    if mode in {"connected", "transcribe"} and item.kind == "video":
+        windows = (item.end_ms - item.start_ms + 179_999) // 180_000
+        lease_seconds = 300 + windows * 480
+    changes = {"lease_token": token, "lease_until": now + lease_seconds,
                operation + "_status": "pending" if syncing else "running", operation + "_error": ""}
     if item.lease_until <= now and item.lease_token:
         # 过期租约也可由另一类任务接管，不能把旧操作留成永远运行中的状态。
@@ -365,7 +399,7 @@ def process(item: Asset, session: Session, me: Actor, operation: str) -> dict:
     cas(session, me, item, changes, Asset.lease_until <= now)
     audit(session, me, "asset." + operation + ".start", item.id, {"version": item.version})
     data = b""
-    if mode in {"local", "connected"} and item.kind != "text":
+    if mode in {"local", "connected", "ocr", "vision", "transcribe"} and item.kind != "text":
         data = session.scalar(select(AssetSource.media).where(
             AssetSource.shop_id == me.shop_id, AssetSource.id == item.source_id,
         ))
@@ -377,7 +411,12 @@ def process(item: Asset, session: Session, me: Actor, operation: str) -> dict:
         if syncing:
             values.update(sync_status="sent", receipt=send_feedback(me, item))
         else:
-            supplement = enhance_content(item, data, mode)
+            if not RECOGNITION_SLOTS.acquire(blocking=False):
+                raise HTTPException(429, "识别任务繁忙，请稍后重试")
+            try:
+                supplement = enhance_content(item, data, mode)
+            finally:
+                RECOGNITION_SLOTS.release()
             check_safe(supplement)
             values.update(**index_values(editorial(item), supplement), enhanced_text=supplement,
                           enhancement_status="done", enhancement_mode=mode, version=item.version + 1,
@@ -398,10 +437,10 @@ def process(item: Asset, session: Session, me: Actor, operation: str) -> dict:
 
 
 @router.post("/assets/{asset_id}/enhance")
-def enhance(asset_id: str, body: Revision, request: Request, session: Store, me: Editor) -> dict:
-    """增强 asset_id（str），附 Revision、Request、Session 和 Actor，返回含处理状态的 dict，版本或租约冲突抛 HTTPException。"""
+def enhance(asset_id: str, body: EnhanceRequest, request: Request, session: Store, me: Editor) -> dict:
+    """增强 asset_id（str），附 EnhanceRequest、Request、Session 和 Actor，返回含处理状态的 dict，版本或租约冲突抛 HTTPException。"""
     item = get_asset(session, me, asset_id, request.state.request_id, body.version)
-    return process(item, session, me, "enhancement")
+    return process(item, session, me, "enhancement", body.method, body.force)
 
 
 @router.post("/assets/{asset_id}/sync")
@@ -421,6 +460,8 @@ def seed_frame(second: int) -> bytes:
 
 def seed(session: Session, shop_id: str) -> None:
     """向 Session 的 shop_id（str 店铺）幂等插入合成样本，不提交、无返回，缺失媒体或索引失败抛 OSError 或 HTTPException。"""
+    if production():
+        raise HTTPException(403, "生产环境禁止导入示例素材")
     me = Actor("synthetic-editor", "admin", shop_id, "合成素材运营")
     primary = shop_id == "shop-a"
     amount = "两份" if primary else "一份"
@@ -460,3 +501,110 @@ def seed(session: Session, shop_id: str) -> None:
             if status == "approved":
                 cas(session, me, row, {"status": "approved", "reviewer": "合成审核员", "version": row.version + 1})
             audit(session, me, "asset.seed", row.id, {"version": row.version, "status": status})
+
+
+@router.post("/assets/{asset_id}/segments/auto")
+def auto_segments(asset_id: str, body: AutoSplit, request: Request, session: Store, me: Editor) -> dict:
+    """用 asset_id（str）、AutoSplit、Request、Session 与 Actor 生成分段 dict，越权、时间异常、识别或冲突抛 HTTPException。"""
+    item = get_asset(session, me, asset_id, request.state.request_id)
+    if item.kind != "video":
+        raise HTTPException(422, "只能对视频生成分段建议")
+    if production() and item.source.casefold() == "synthetic":
+        raise HTTPException(403, "生产环境禁止自动处理合成示例")
+    if item.status == "retired" or item.version != body.version:
+        raise HTTPException(409, "分段基准已改变，请刷新同源片段")
+    original = item.source_id
+    versions = [(row.id, row.version) for row in active_segments(session, me.shop_id, original)]
+    if body.captions is not None:
+        source = "captions"
+        cues = read_captions(body.captions, item.duration_ms)
+    else:
+        source = asr_backend()
+        if not RECOGNITION_SLOTS.acquire(blocking=False):
+            raise HTTPException(429, "识别任务繁忙，请稍后重试")
+        try:
+            media = session.scalar(select(AssetSource.media).where(
+                AssetSource.shop_id == me.shop_id, AssetSource.id == original))
+            if not media:
+                raise HTTPException(503, "净化后的原片已不可用，请检查媒体存储")
+            # 推理期间释放数据库连接。重读全组版本，避免旧建议覆盖处理期间兄弟片段的人工修改。
+            session.commit()
+            cues = transcribe(media, 0, item.duration_ms)
+        except OSError:
+            raise HTTPException(503, "音频处理失败，请检查临时存储") from None
+        finally:
+            RECOGNITION_SLOTS.release()
+    segments = suggestions(cues, body.target_sec)
+    current = active_segments(session, me.shop_id, original)
+    if versions != [(row.id, row.version) for row in current] or item.version != body.version:
+        raise HTTPException(409, "生成建议期间素材已更改，请重新识别")
+    rows = []
+    if body.apply:
+        rows = apply_split(session, me, item, Split(version=body.version, segments=segments), expected_versions=versions)
+    audit(session, me, "asset.timeline", item.id,
+          {"source": source, "count": len(segments), "apply": body.apply, "version": body.version})
+    session.commit()
+    return {"source": source, "segments": segments, "items": [describe(row) for row in rows], "version": body.version}
+
+
+def rebuild_index(item: Asset, session: Session, me: Actor, force: bool = True) -> dict:
+    """按 item（Asset）、Session、Actor 和 force（bool 强制）重算同一行索引，返回 dict，租约、配置或版本冲突抛 HTTPException。"""
+    if production() and item.source.casefold() == "synthetic":
+        raise HTTPException(403, "生产环境禁止重建合成示例索引")
+    if item.lease_until > int(time.time()):
+        raise HTTPException(409, "素材正在处理，请稍后重试")
+    if not force and item.manual_question and item.model == embedding_model():
+        return describe(item)
+    fields = validate_fields(editorial(item))
+    check_safe(item.enhanced_text)
+    # 不修改人工内容、审核状态或既有回执。只在原版本未被编辑、未启动新任务时切换两列向量。
+    session.commit()
+    values = index_values(fields, item.enhanced_text)
+    values.update(version=item.version + 1, lease_until=0, lease_token="")
+    if item.enhancement_status == "running":
+        values.update(enhancement_status="failed", enhancement_error="原增强租约已过期，请重试")
+    if item.sync_status == "pending":
+        values.update(sync_status="failed", sync_error="原回流租约已过期，请重试")
+    cas(session, me, item, values, Asset.lease_until <= int(time.time()), Asset.lease_token == item.lease_token)
+    audit(session, me, "asset.reindex", item.id, {"version": item.version, "model": item.model})
+    session.commit()
+    return describe(item)
+
+
+@router.post("/assets/{asset_id}/reindex")
+def reindex(asset_id: str, body: Revision, request: Request, session: Store, me: Editor) -> dict:
+    """为 asset_id（str）指定的 Revision 重新生成向量，输入 Request、Session 和 Actor，返回 dict，越权或冲突抛 HTTPException。"""
+    item = get_asset(session, me, asset_id, request.state.request_id, body.version)
+    return rebuild_index(item, session, me)
+
+
+@router.post("/assets/rescan")
+def rescan(body: Rescan, request: Request, session: Store, me: Editor) -> dict:
+    """按 Rescan、Request、Session 和 Actor 进行有界重扫，返回逐条结果 dict，整批越权或重复编号抛 HTTPException。"""
+    if len(set(body.ids)) != len(body.ids):
+        raise HTTPException(422, "同一批不能包含重复编号")
+    versions = dict(session.execute(select(Asset.id, Asset.version).where(
+        Asset.shop_id == me.shop_id, Asset.id.in_(body.ids), Asset.status != "retired")).all())
+    if len(versions) != len(body.ids):
+        # 在任何模型或写请求之前完成全批授权，不泄露究竟哪一个编号属于其他店铺。
+        deny(session, me, "rescan", request.state.request_id)
+    rows = []
+    for identifier in body.ids:
+        version = versions[identifier]
+        try:
+            item = get_asset(session, me, identifier, request.state.request_id, version)
+            if body.method == "reindex":
+                data = rebuild_index(item, session, me, body.force)
+                error = ""
+            else:
+                data = process(item, session, me, "enhancement", body.method, body.force)
+                error = data["enhancement_error"]
+            version = data["version"]
+        except HTTPException as failure:
+            session.rollback()
+            error = str(failure.detail)
+        rows.append({"id": identifier, "version": version, "ok": not error, "error": error})
+    audit(session, me, "asset.rescan", body.method,
+          {"count": len(rows), "failed": sum(not row["ok"] for row in rows), "force": body.force})
+    session.commit()
+    return {"items": rows}

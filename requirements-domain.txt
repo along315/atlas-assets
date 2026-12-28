@@ -2,3 +2,5 @@ pgvector==0.5.1
 pillow==13.0.0
 # 联网增强时另建受限 OCR 进程环境，依赖 rapidocr==3.10.1、onnxruntime==1.23.2 及本地模型，见 docs/ENGINEERING.md。
 # 视频探测与裁切需要系统 ffprobe、ffmpeg（含 libx264、aac 编码器）。
+# 可复现的本机识别环境单独安装 rapidocr-onnxruntime==1.4.4、onnxruntime==1.23.2 和 vosk==0.3.45。
+# 模型安装、摘要校验、独立解释器及回环推理配置见 docs/BUSINESS_REVIEW.md。

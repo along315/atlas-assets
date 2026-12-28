@@ -70,9 +70,9 @@ CREATE TABLE atlas_sessions (
     FOREIGN KEY(user_id) REFERENCES atlas_accounts (id) ON DELETE CASCADE
 );
 
-CREATE INDEX ix_atlas_sessions_expires ON atlas_sessions (expires);
-
 CREATE INDEX ix_atlas_sessions_user_id ON atlas_sessions (user_id);
+
+CREATE INDEX ix_atlas_sessions_expires ON atlas_sessions (expires);
 
 CREATE TABLE rag_assets (
     id VARCHAR(36) NOT NULL,
@@ -89,6 +89,7 @@ CREATE TABLE rag_assets (
     maintainer VARCHAR(100) NOT NULL,
     category VARCHAR(80) NOT NULL,
     tags JSON NOT NULL,
+    manual_question TEXT,
     retrieval_text TEXT NOT NULL,
     enhanced_text TEXT NOT NULL,
     enhancement_status VARCHAR(16) NOT NULL,

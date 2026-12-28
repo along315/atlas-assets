@@ -1,11 +1,13 @@
 import { useState, type ChangeEvent, type FormEvent, type MouseEvent } from "react"
 import { ArrowLeft, Plus, Scissors, Trash2 } from "lucide-react"
-import { Preview, timecode, type Asset } from "./AssetMedia"
-import { useQuery, Waiting } from "./AssetUI"
+import { Preview, timecode, type Asset, type Capabilities } from "./AssetMedia"
+import { api } from "./api"
+import { failure, useQuery, Waiting } from "./AssetUI"
 
 export type WindowSpec = {start_sec:number; end_sec:number; title:string; retrieval_text:string}
 type Draft = {key:number;start_sec:string;end_sec:string;title:string;retrieval_text:string}
-type Props = {asset:Asset; save:(segments:WindowSpec[])=>void; back:()=>void; busy:boolean; dirty:()=>void; conflict:boolean}
+type Proposal = {version:number;source:"vosk"|"provider"|"captions";segments:WindowSpec[]}
+type Props = {asset:Asset;capabilities?:Capabilities;preparing:(busy:boolean)=>void; save:(segments:WindowSpec[])=>void; back:()=>void; busy:boolean; dirty:()=>void; conflict:boolean}
 
 /** 装载完整的同源清单，防止只发一段覆盖其余素材。参数为素材、提交/返回/修改函数及锁标志，返回编辑页，加载失败可重试。 */
 export default function SegmentEditor(props:Props) {
@@ -14,7 +16,7 @@ export default function SegmentEditor(props:Props) {
 }
 
 /** 将已有片段转换为可逐字编辑的输入值。参数 item 为素材、index 为数字序号，返回表单行，无异常。 */
-function draft(item:Asset,index:number):Draft {
+function draft(item:WindowSpec,index:number):Draft {
   return {key:index, start_sec:String(item.start_sec), end_sec:String(item.end_sec), title:item.title, retrieval_text:item.retrieval_text}
 }
 
@@ -34,7 +36,14 @@ function validate(rows:Draft[],duration:number) {
 }
 
 /** 提供真实片段预览、分段轨道和整组替换确认。参数为编辑器控制信息与原始片段数组，返回分段表单，错误留在当前步骤。 */
-function SegmentForm({asset,save,back,busy,dirty,original,conflict}:Props & {original:Asset[]}) {
+function SegmentForm({asset,save,back,busy:submitting,dirty,original,conflict,capabilities,preparing}:Props & {original:Asset[]}) {
+  const [working,setWorking] = useState(false)
+  const [seconds,setSeconds] = useState("30")
+  const [captions,setCaptions] = useState("")
+  const [proposal,setProposal] = useState<Proposal>()
+  const [issue,setIssue] = useState("")
+  const [controller,setController] = useState<AbortController>()
+  const busy = working || submitting
   const [rows,setRows] = useState(original.map(draft))
   const [serial,setSerial] = useState(original.length)
   const [active,setActive] = useState(asset)
@@ -43,6 +52,41 @@ function SegmentForm({asset,save,back,busy,dirty,original,conflict}:Props & {ori
   const baseline = original.find(/** 核验当前操作的片段。参数为素材，返回是否同一标识，无异常。 */
     row=>row.id===asset.id)
   const stale = !baseline || baseline.version!==asset.version || conflict
+  const asr = capabilities?.asr==="vosk" || capabilities?.asr==="provider"
+  /** 更新分段依据。接收输入框或文本域事件，清空过期建议，无返回值或异常。 */
+  function changeSource(event:ChangeEvent<HTMLInputElement|HTMLTextAreaElement>) {
+    if (event.target.name==="captions") setCaptions(event.target.value)
+    else setSeconds(event.target.value)
+    setIssue("");setProposal(undefined);setConfirm(false)
+  }
+  /** 取消本次建议请求，无参数、返回值或异常，不发起分段写入。 */
+  function cancel() {controller?.abort()}
+  /** 按原片版本请求时间轴建议，无参数，返回 Promise<void>，请求失败保留原片段和输入。 */
+  async function suggest():Promise<void> {
+    if (busy || stale || (!asr && !captions.trim())) return
+    const target=Number(seconds)
+    if (!Number.isInteger(target) || target<5 || target>600) {setIssue("目标时长需为 5 至 600 秒的整数。");return}
+    const request=new AbortController()
+    setController(request);setWorking(true);preparing(true);setIssue("");setProposal(undefined);setConfirm(false)
+    try {
+      const response=await api<Proposal>("/api/assets/"+encodeURIComponent(asset.id)+"/segments/auto",{
+        method:"POST",signal:AbortSignal.any([request.signal,AbortSignal.timeout(330000)]),
+        body:JSON.stringify({version:asset.version,target_sec:target,apply:false,captions:captions.trim() || undefined}),
+      })
+      if (response.version!==asset.version) throw new Error("生成建议期间素材版本已变化。")
+      if (!response.segments.length || response.segments.length>32) throw new Error("未返回有效的分段建议。")
+      const reason=validate(response.segments.map(draft),asset.duration_sec)
+      if (reason) throw new Error(reason)
+      setProposal(response)
+    } catch (cause) {setIssue(request.signal.aborted?"已取消读取建议。":failure(cause))}
+    finally {setController(undefined);setWorking(false);preparing(false)}
+  }
+  /** 仅将用户选中的建议带回可编辑草稿，无参数、返回值或异常，最终提交仍需复核整组。 */
+  function adopt() {
+    if (!proposal || busy || stale) return
+    const next=proposal.segments.map(draft)
+    setRows(next);setSerial(next.length);setConfirm(false);dirty();setProposal(undefined)
+  }
   /** 更新单个表单项。参数 event 为输入框变更事件，无返回值及异常。 */
   function update(event:ChangeEvent<HTMLInputElement>) {
     const {name,value,dataset} = event.currentTarget
@@ -93,6 +137,22 @@ function SegmentForm({asset,save,back,busy,dirty,original,conflict}:Props & {ori
           </button>)}
       </div>
     </div>
+    <details className="inset">
+      <summary>自动分段建议</summary>
+      <div className="stack">
+        <div className="row"><label>目标秒数 <input name="target" type="number" min={5} max={600} step={1} disabled={busy} value={seconds} onChange={changeSource}/></label>
+          <span className="tag">{captions.trim() ? "字幕时间轴" : capabilities?.asr==="vosk" ? "本地 Vosk" : asr ? "语音识别服务" : "等待字幕"}</span></div>
+        <label className="field">SRT / WebVTT 字幕<textarea name="captions" rows={4} value={captions} onChange={changeSource} disabled={busy}/></label>
+        {working ? <button type="button" onClick={cancel}>取消分析</button> :
+          <button type="button" disabled={busy || stale || (!asr && !captions.trim())} onClick={suggest}>生成分段建议</button>}
+        {issue && <div role="alert" className="error">{issue}</div>}
+        {proposal && <>
+          <ol className="am-proposals">{proposal.segments.map(/** 以 WindowSpec 和数字下标展示时间段建议，返回列表项，无异常。 */
+            (row,index)=><li key={index}><span className="timecode">{timecode(row.start_sec)} – {timecode(row.end_sec)}</span> {row.title}</li>)}</ol>
+          <button type="button" disabled={busy || stale} onClick={adopt}>用 {proposal.segments.length} 条建议替换草稿</button>
+        </>}
+      </div>
+    </details>
     <div className="am-rail" aria-label="拟提交的片段时间轴" role="img">
       {rows.map(/** 按原片比例定位有效区间。参数为草稿行及数字序号，返回轨道图块或空节点，无异常。 */
         (row,i)=>{

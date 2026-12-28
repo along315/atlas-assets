@@ -4,15 +4,27 @@ import { FileText, Image as Picture, ImageOff, Play, RotateCcw, Video } from "lu
 export const kinds = {text:{title:"文本",icon:FileText}, image:{title:"图片",icon:Picture}, video:{title:"视频",icon:Video}}
 export const states = {pending:"待审核",approved:"已发布",rejected:"已驳回",withdrawn:"已撤回",retired:"已失效"}
 export const enhancementSources: Record<string,string> = {
-  local:"本地特征提取", cli:"本地模型文字摘要", appkey:"模型 API 文字摘要", connected:"多模态识别",
+  local:"离线特征提取", ocr:"文字识别", vision:"图文识别", transcribe:"语音转写和摘要", cli:"本地模型文字摘要", appkey:"模型 API 文字摘要", connected:"多模态识别",
 }
 export type Kind = keyof typeof kinds
 export type Status = keyof typeof states
 export type Media = {id:string; kind:Kind; title:string; url:string; start_sec:number; end_sec:number; product_id:string; source:string; version:number}
 export type Asset = Media & {
   external_id:string; status:Status; owner:string; maintainer:string; category:string; tags:string[]; description:string; retrieval_text:string
+  index_text:string; index_model:string; index_stage:"manual"|"enriched"; index_current:boolean
   duration_sec:number; generation:number; updated_at:string; review_note:string; reviewer:string; enhanced_text:string; enhancement_mode:string
   enhancement_status:"idle"|"running"|"done"|"failed"; enhancement_error:string; sync_status:"idle"|"pending"|"sent"|"failed"; sync_error:string
+}
+/** 店内处理配置，布尔字段只代表配置，实际调用结果随资产返回。 */
+export interface Capabilities {
+  production:boolean
+  embedding:{model:string;configured:boolean;dimensions:number;kind:"offline"|"provider"}
+  enhancement:string
+  ocr:boolean
+  vision:boolean
+  asr:"vosk"|"provider"|"unconfigured"
+  summary:boolean
+  issues:string[]
 }
 export type Hit = Media & {text:string;score:number}
 export type Collection = {items:Asset[];total:number;counts:Record<Status|"all",number>;model:string;mode:string;dimensions:number}
@@ -62,9 +74,12 @@ export function Preview({item,thumb=false}:{item:Asset|Hit;thumb?:boolean}) {
   </span>
   // 仅允许本仓的授权媒体和预览路径，避免后端字段异常时浏览器访问站外资源。
   const safe = /^\/api\/(?:assets\/[\w-]+\/preview|media\/[\w-]+)(?:#t=[\d.]+,[\d.]+)?$/.test(item.url)
-  if (error || !safe) return <span className={thumb?"thumb am-failed":"inset row"}>
+  // 媒体地址必须同时匹配本条记录的标识和当前视图的权限，防止投放预览退回管理入口。
+  const expected = "status" in item ? "/api/assets/"+item.id+"/preview" : "/api/media/"+item.id
+  const allowed = safe && item.url.split("#")[0]===expected
+  if (error || !allowed) return <span className={thumb?"thumb am-failed":"inset row"}>
     <ImageOff size={19}/>{"status" in item && item.status==="retired" ? "此版本已失效" : "预览不可用"}
-    {!thumb && safe && <button type="button" onClick={retry}>重新加载</button>}
+    {!thumb && allowed && <button type="button" onClick={retry}>重新加载</button>}
   </span>
   if (thumb) return <span className="thumb">
     {item.kind==="image" ? <img loading="lazy" src={item.url} alt="" onError={failed}/> : <>

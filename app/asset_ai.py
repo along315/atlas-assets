@@ -11,16 +11,15 @@ import subprocess
 import sys
 import unicodedata
 from pathlib import Path
-from urllib.parse import urlsplit
+
 
 import httpx
 from fastapi import HTTPException
 from PIL import Image
 
-from .asset_media import transcode
+from .asset_config import LOCAL_MODEL, embedding_model, endpoint, production
 from .asset_models import DIMENSIONS, Asset
 
-LOCAL_MODEL = "atlas-zh-features-v2"
 SENSITIVE = re.compile(
     r"(?:https?|ftp|file|s3|oss|data|javascript):|www\.|(?:^|\s)//|[\w.+-]+@[\w.-]+"
     r"|(?:\+?\d[ ()-]*){7,}|(?:USD|EUR|CNY|RMB|GBP|[$￥¥€£])\s*\d[\d.,]*"
@@ -49,34 +48,6 @@ def safe_text(value: str) -> str:
     return "。".join(line.strip() for line in lines if line.strip() and not SENSITIVE.search(line))
 
 
-def embedding_model() -> str:
-    """取得向量空间标识。参数无，返回 str 模型与部署版本，配置非法时抛 HTTPException。"""
-    model = os.getenv("ASSET_EMBEDDING_MODEL", "").strip()
-    if not model:
-        return LOCAL_MODEL
-    revision = os.getenv("ASSET_EMBEDDING_REVISION", "")
-    if not re.fullmatch(r"[\w.-]{1,90}", model) or not re.fullmatch(r"[\w.-]{1,48}", revision):
-        raise HTTPException(503, "外部向量模型需配置合法名称及固定版本")
-    return f"{model}@{revision}"
-
-
-def ai_mode() -> str:
-    """无参数，解析按需增强的实际来源，返回 str，模式配置非法时抛 HTTPException。"""
-    value = os.getenv("ASSET_ENHANCE_MODE", "shared")
-    if value == "shared":
-        from .llm import ModelError, mode
-
-        try:
-            selected = mode()
-        except ModelError:
-            raise HTTPException(503, "请检查 ATLAS_LLM_MODE 配置") from None
-        # 模型或密钥只在人工触发增强时访问。显式离线沿用本地特征提取。
-        return "local" if selected == "offline" else selected
-    if value not in {"local", "connected"}:
-        raise HTTPException(503, "增强模式应设为 shared、local 或 connected")
-    return value
-
-
 def normalized(values: list[float]) -> list[float]:
     """验证并归一化 values（list[float] 原始向量），返回 1024 维 list[float]，异常向量抛 HTTPException。"""
     if not isinstance(values, list) or len(values) != DIMENSIONS or any(
@@ -97,6 +68,9 @@ def local_vector(value: str) -> list[float]:
     for concept, pattern in _CONCEPTS.items():
         if re.search(pattern, content):
             features["概念/" + concept] = 4.0
+    # OCR 常将英文铭牌中的空格合并。为短语保留一个去空格等价词，同时保留原词，不改写人工输入。
+    for phrase in re.findall(r"[a-z0-9]+(?:[ \t]+[a-z0-9]+){1,5}", content):
+        features["词/" + "".join(phrase.split())] = 1.6
     for run in re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", content):
         if run.isascii():
             features["词/" + run] = 1.6
@@ -118,19 +92,24 @@ def local_vector(value: str) -> list[float]:
 
 def provider(path: str, **kwargs: object) -> dict:
     """调用已配置的模型端点。path 为固定 str 路径，kwargs 为 httpx 请求参数，返回 dict，配置和上游异常抛 HTTPException。"""
-    prefix = "ASSET_ASR" if path == "/audio/transcriptions" else "ASSET_AI"
-    root = os.getenv(prefix + "_BASE_URL", "").rstrip("/")
-    key = os.getenv(prefix + "_API_KEY", "")
+    prefix = {"/audio/transcriptions": "ASSET_ASR", "/embeddings": "ASSET_EMBEDDING"}.get(path, "ASSET_AI")
+    if path == "/chat/completions":
+        messages = kwargs.get("json", {}).get("messages", [])
+        if messages:
+            prefix = "ASSET_VL" if isinstance(messages[-1].get("content"), list) else "ASSET_SUMMARY"
+    root, key = endpoint(prefix)
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    seconds = 90 if prefix in {"ASSET_VL", "ASSET_ASR"} else 35
+    if prefix == "ASSET_VL":
+        # 低功耗主机首次解码视觉上下文较慢。只延长显式配置的读超时，连接及其余供应商保持原预算。
+        configured = os.getenv("ASSET_VL_TIMEOUT_SECONDS", "90")
+        if not re.fullmatch(r"[0-9]{2,3}", configured) or not 10 <= int(configured) <= 300:
+            raise HTTPException(503, "视觉模型读取超时必须为 10 到 300 秒的整数")
+        seconds = int(configured)
+    timeout = httpx.Timeout(90 if prefix in {"ASSET_VL", "ASSET_ASR"} else 35, connect=5, read=seconds)
     try:
-        parts = urlsplit(root)
-    except ValueError:
-        raise HTTPException(503, f"{prefix} 的服务端点无效") from None
-    if (not key or parts.scheme != "https" or not parts.hostname or parts.username
-            or parts.query or parts.fragment):
-        raise HTTPException(503, f"请配置 {prefix} 的 HTTPS 端点及凭据")
-    try:
-        with httpx.Client(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(35, connect=5)) as client:
-            with client.stream("POST", root + path, headers={"Authorization": f"Bearer {key}"}, **kwargs) as response:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as client:
+            with client.stream("POST", root + path, headers=headers, **kwargs) as response:
                 if response.status_code != 200:
                     raise HTTPException(502, f"模型服务返回 HTTP {response.status_code}，请检查配额及配置")
                 body = bytearray()
@@ -155,9 +134,13 @@ def embed(value: str) -> list[float]:
         return local_vector(value)
     response = provider("/embeddings", json={"model": model.split("@")[0], "input": [value], "dimensions": DIMENSIONS})
     try:
-        if response.get("model", model.split("@")[0]) != model.split("@")[0] or len(response["data"]) != 1:
+        if response.get("model", None if production() else model.split("@")[0]) != model.split("@")[0] or len(response["data"]) != 1:
             raise HTTPException(502, "向量服务返回了不同模型或错误数量的向量")
-        return normalized(response["data"][0]["embedding"])
+        values = normalized(response["data"][0]["embedding"])
+        # 零长、非有限以外还拒绝整列常数占位，不能把无语义的固定输出当成可用生产向量。
+        if production() and max(values) == min(values):
+            raise HTTPException(502, "向量模型返回无区分度的常量，请核对实际推理服务")
+        return values
     except (TypeError, KeyError, IndexError):
         raise HTTPException(502, "向量服务缺少 embedding 结果") from None
 
@@ -184,7 +167,8 @@ def index_values(fields: dict, enhancement: str = "") -> dict:
             combined = normalized([a + 0.7 * b for a, b in zip(first, supplement)])
         else:
             combined = embed(base + "\n" + enhancement)
-    return {"manual_embedding": first, "embedding": combined, "model": embedding_model()}
+    return {"manual_embedding": first, "embedding": combined, "model": embedding_model(),
+            "manual_question": fields["retrieval_text"], "retrieval_text": base + ("\n" + enhancement if enhancement else "")}
 
 
 def rapid_ocr(data: bytes) -> str:
@@ -194,6 +178,7 @@ def rapid_ocr(data: bytes) -> str:
             [os.getenv("ASSET_RAPIDOCR_PYTHON", sys.executable), "-I", str(Path(__file__).with_name("asset_ocr.py"))],
             input=data, capture_output=True, timeout=50, check=True,
             env={"PATH": os.environ.get("PATH", ""), "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1",
+                 "ASSET_RAPIDOCR_ENGINE": os.getenv("ASSET_RAPIDOCR_ENGINE", "custom"),
                  "ASSET_RAPIDOCR_MODELS": os.getenv("ASSET_RAPIDOCR_MODELS", ""),
                  "ASSET_RAPIDOCR_SHA256": os.getenv("ASSET_RAPIDOCR_SHA256", "")},
         )
@@ -250,14 +235,22 @@ def enhance_content(asset: Asset, data: bytes, mode: str) -> str:
     """分析 asset（Asset 片段）、data（bytes 净化源文件）和 mode（str 模式），返回 str 独立检索补充，失败抛 HTTPException 或 OSError。"""
     if mode in {"cli", "appkey"}:
         # 明确列出允许发给模型的文字。原片、内部编号、责任人、审核信息和历史增强均不参与摘要。
-        fields = [asset.title, asset.retrieval_text, asset.description, asset.category, *asset.tags]
+        fields = [asset.title, asset.manual_question or asset.retrieval_text, asset.description, asset.category, *asset.tags]
         content = safe_text("\n".join(fields))[:3000]
         if not content:
             raise HTTPException(422, "没有可用于增强的安全文字")
         return "文字摘要 " + completion("asset-summary", content, text_mode=mode)
-    if mode not in {"local", "connected"}:
+    if mode == "ocr":
+        text = rapid_ocr(data)
+        if not text:
+            raise HTTPException(422, "图片未识别到足够可信的安全文字，请更换清晰图片")
+        return "识别文字 " + text
+    if mode not in {"local", "connected", "vision", "transcribe"}:
         raise HTTPException(503, "增强模式不正确")
     if asset.kind == "text":
+        if mode == "connected":
+            content = safe_text("\n".join([asset.title, asset.manual_question or asset.retrieval_text, asset.description]))
+            return "文字摘要 " + completion(os.getenv("ASSET_SUMMARY_MODEL", "qwen-plus"), content[:3000])
         # 文本已有可信描述，仅抽取已有的主题词作为索引补充。
         return "主题词 " + "、".join(dict.fromkeys([asset.category, *asset.tags, asset.title]))
     if mode == "local":
@@ -278,10 +271,10 @@ def enhance_content(asset: Asset, data: bytes, mode: str) -> str:
             {"type": "text", "text": "中文描述图片主体、用途和可用于检索的问题。"},
         ])
         return f"图像描述 {caption}" + (f"。识别文字 {ocr}" if ocr else "")
-    audio = transcode(data, asset.start_ms, asset.end_ms, audio=True)
-    response = provider("/audio/transcriptions", files={"file": ("audio.mp3", audio, "audio/mpeg")},
-                        data={"model": os.getenv("ASSET_ASR_MODEL", "whisper-1"), "response_format": "json"})
-    transcript = response.get("text")
+    from .asset_timeline import transcribe
+
+    # 使用与自动分段相同的受限音轨抽取器，摘要只消费当前片段的识别文字。
+    transcript = "。".join(cue.text for cue in transcribe(data, asset.start_ms, asset.end_ms, timed=False))
     if not isinstance(transcript, str) or not (clean := safe_text(transcript[:12000])):
         raise HTTPException(502, "语音服务未返回可用的安全转写")
     summary = completion(os.getenv("ASSET_SUMMARY_MODEL", "qwen-plus"), "归纳这段转写的主题和可回答的问题。\n" + clean)

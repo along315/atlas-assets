@@ -8,7 +8,10 @@
 | POST | `/api/auth/login` | 校验 Login、Request 来源和 Session，给 Response 设置 Cookie，返回身份字典，失败抛 401 或 429 |
 | POST | `/api/auth/logout` | 从 Request 读取令牌，在 Session 和 Response 同时撤销，返回状态字典，数据库异常回滚 |
 | GET | `/api/auth/me` | 返回 Actor 身份字典，身份缺失由依赖抛 401 |
-| GET | `/api/audit` | 按 Actor 店铺从 Session 分页读取审计，返回字典，越权或页码无效抛 403 或 422 |
+| GET | `/api/audit` | 按 Actor 店铺从 Session 分页读取审计，整数 limit 和 offset 限制范围，可选追踪串筛选；返回字典，越权或参数无效抛 HTTPException |
+| GET | `/ready` | 接收 Request，仅返回包含 ready 布尔值的 JSONResponse，未就绪为 503，无预期异常 |
+| GET | `/api/admin/readiness` | 按 Request 与已认证管理员 me（Actor）实时核验本店，返回字典，未登录或越权由依赖抛 HTTPException |
+| GET | `/api/assets-capabilities` | 按 me（Actor 管理身份）查看识别和索引部署状态，返回 dict，不执行模型调用，越权由依赖抛 HTTPException |
 | GET | `/api/assets` | 查询管理列表 |
 | POST | `/api/assets/import` | 鉴权后限流读取 Request，使用 Session、Actor 返回素材 dict，超限抛 HTTPException 413，繁忙抛 429 |
 | GET | `/api/assets/{asset_id}` | 读取 asset_id（str），参数还含 Request、Session、Actor，返回工作台 dict，越权或不存在抛 HTTPException |
@@ -24,5 +27,8 @@
 | GET | `/api/search` | 检索全部已批准候选 |
 | GET | `/api/delivery` | 按阈值投放 |
 | GET | `/api/search/compare` | 比较人工与增强排序 |
-| POST | `/api/assets/{asset_id}/enhance` | 增强 asset_id（str），附 Revision、Request、Session 和 Actor，返回含处理状态的 dict，版本或租约冲突抛 HTTPException |
+| POST | `/api/assets/{asset_id}/enhance` | 增强 asset_id（str），附 EnhanceRequest、Request、Session 和 Actor，返回含处理状态的 dict，版本或租约冲突抛 HTTPException |
 | POST | `/api/assets/{asset_id}/sync` | 回流 asset_id（str），附 Revision、Request、Session 和 Actor，返回含回执状态的 dict，越权或版本冲突抛 HTTPException |
+| POST | `/api/assets/{asset_id}/segments/auto` | 用 asset_id（str）、AutoSplit、Request、Session 与 Actor 生成分段 dict，越权、时间异常、识别或冲突抛 HTTPException |
+| POST | `/api/assets/{asset_id}/reindex` | 为 asset_id（str）指定的 Revision 重新生成向量，输入 Request、Session 和 Actor，返回 dict，越权或冲突抛 HTTPException |
+| POST | `/api/assets/rescan` | 按 Rescan、Request、Session 和 Actor 进行有界重扫，返回逐条结果 dict，整批越权或重复编号抛 HTTPException |

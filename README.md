@@ -2,13 +2,13 @@
 
 让运营把文字、图片、视频片段整理成可回答具体商品问题的资料。审核后的内容按商品、店铺和相似度检索，视频引用能直接跳到命中位置。
 
-[查看实机操作视频 · 25.6 秒](docs/media/walkthrough.mp4)　[快速启动](docs/QUICKSTART.md)　[接口清单](docs/API.md)　[工程实现](docs/ENGINEERING.md)　[验收记录](docs/VERIFICATION.md)
+[查看实机操作视频 · 18.4 秒](docs/media/walkthrough.mp4)　[五轮复审与复验](docs/RELEASE.md)　[快速启动](docs/QUICKSTART.md)　[接口清单](docs/API.md)　[工程实现](docs/ENGINEERING.md)　[验收记录](docs/VERIFICATION.md)
 
 ![多模态素材库的操作工作台](docs/media/overview.png)
 
 ## 运行自己的实例
 
-需要 Linux、Bash、Docker Engine 和 Compose 插件、Buildx、Python 3、OpenSSL、GNU coreutils 与 flock。使用能读取此私有仓库的 GitHub 账号。Docker 会构建前后端并准备 PostgreSQL，首次启用 CLI 时会下载本地模型。无需在宿主机安装 Node 或单独维护 PostgreSQL。
+需要 Linux、Bash、Docker Engine 和 Compose 插件、Buildx、Python 3、OpenSSL、GNU coreutils 与 flock。公开仓库可以直接克隆。Docker 会构建前后端并准备 PostgreSQL，首次启用 CLI 时会下载本地模型。无需在宿主机安装 Node 或单独维护 PostgreSQL。
 
 ```bash
 git clone https://github.com/along315/atlas-assets.git
@@ -21,9 +21,40 @@ curl -fsS http://127.0.0.1:8618/health
 
 打开 [本机工作台](http://127.0.0.1:8618/)，使用刚创建的账号和交互输入的口令登录。默认仅监听回环地址。远程部署需要 HTTPS 代理，按[正式部署与恢复](docs/QUICKSTART.md)初始化。
 
-导入自有素材，填写商品、责任人、标签及可回答的问题。审核发布后在召回对比中查排名，再在投放预览中核对图片数量和视频片段。更换向量算法后按店铺重算索引。
+## 发布第一条能被检索到的素材
+
+1. 先核对向量配置。本地体验可用内置检索。正式环境需要 1024 维嵌入服务，设置 `ASSET_EMBEDDING_BASE_URL`、`ASSET_EMBEDDING_API_KEY`、`ASSET_EMBEDDING_MODEL` 和 `ASSET_EMBEDDING_REVISION`。默认文字 CLI 不能代替向量模型、图像识别或语音转写。
+2. 运营或管理员打开「全部素材」→「添加素材」，媒体文件留空。商品编码填 `GARDEN-PASS`，标题填“植物园通行证激活”，分类填“入园”，责任人填“园区运营”，维护人填“内容组”。
+3. 对客描述填“在植物园入口扫码激活。”，人工检索文本填“植物园通行证如何激活？”，保存。审核员或管理员从「审核队列」核对同一条素材，选择「批准发布」。
+4. 在「投放预览」明确填写同一商品和原问题，点击「预览投放」，核对命中标题与正文。若只见保守提示，到「召回对比」查分数、发布状态和向量版本。撤回后再查，原素材应停止交付。
+
+可用 `ASSET_VL_TIMEOUT_SECONDS` 设置视觉模型读取超时，默认 90 秒，允许 10 至 300 秒。先用授权样本测量冷启动时间，再调整本机预算。
+
+### 使用本仓 Docker 内的向量服务
+
+默认托管 CLI 启动后执行 `./scripts/atlas.sh model-pull bge-m3:latest`。在 `runtime.env` 填下列三项，保留默认 `OLLAMA_HOST=http://ollama:11434`，不要为该明文容器地址设置 API Key。版本标识用于隔离索引，应根据本次实际安装的权重清单命名。
+
+```dotenv
+ASSET_EMBEDDING_BASE_URL=http://ollama:11434/v1
+ASSET_EMBEDDING_MODEL=bge-m3:latest
+ASSET_EMBEDDING_REVISION=garden-v1
+```
+
+重新执行 `./scripts/atlas.sh up`，检查管理员就绪页的权重项目，再用已知素材核验召回。已有资料需要先备份并重建索引。更换权重时更改版本，旧空间不会自动混入新结果。外部托管服务使用 HTTPS 和单独凭据。
 
 [业务模型配置](docs/TEXT_MODEL.md) · [合成媒体](docs/samples/README.md)
+
+## 素材增强与重建索引
+
+生产检索需配置向量模型。支持 OCR、视觉描述、基于转写或字幕的分段建议、逐条重扫和向量版本核对。人工说明与机器补充分别保存。
+
+投用前根据素材授权安装模型，验证检索质量、撤回传播、容量和媒体处理时延。
+
+[业务复核](docs/BUSINESS_REVIEW.md) · [页面复核](docs/FRONTEND_REVIEW.md) · [部署与账号](docs/DEPLOYMENT_REVIEW.md) · [升级和回退](docs/UPGRADE.md) · [就绪检查](docs/READINESS.md)
+
+下图来自本机 HTTPS 配置，使用独立空库创建管理员后登录。没有导入演练数据。部署时先用 `/health` 确认进程存活，再检查 `/ready` 和管理员接口 `/api/admin/readiness`。上游凭据及模型效果另行验收。
+
+![多模态素材库首次登录](docs/media/production.png)
 
 ## 复现视频中的案例
 
@@ -72,6 +103,10 @@ flowchart LR
 
 | 命令 | 作用 |
 |---|---|
+| `./scripts/verify-release.sh fresh` | 用正式配置从版本 SQL 建立独立空库，检查两店权限、会话与本仓业务 |
+| `./scripts/verify-release.sh upgrade` | 通过 Git 历史恢复上版结构，带数据升级并执行相同检查 |
+| `./scripts/atlas.sh account create editor shop-a operator 运营` | 交互创建独立岗位账号 |
+| `./scripts/atlas.sh account revoke editor shop-a operator` | 撤销该账号已有会话 |
 | `./scripts/atlas.sh config` | 校验配置，不输出完整密钥 |
 | `./scripts/atlas.sh test` | 构建页面并在隔离容器中运行后端测试 |
 | `./scripts/atlas.sh logs app` | 查看近期应用日志 |

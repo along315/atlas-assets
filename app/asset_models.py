@@ -80,6 +80,8 @@ class Asset(Base):
     maintainer: Mapped[str] = mapped_column(String(100))
     category: Mapped[str] = mapped_column(String(80))
     tags: Mapped[list[str]] = mapped_column(JSON)
+    # 旧版该列仅含问题。增量迁移先分离人工输入，防止增强重跑时将旧机器段落当成人工资料。
+    manual_question: Mapped[str | None] = mapped_column(Text)
     retrieval_text: Mapped[str] = mapped_column(Text)
     enhanced_text: Mapped[str] = mapped_column(Text, default="")
     enhancement_status: Mapped[str] = mapped_column(String(16), default="idle")

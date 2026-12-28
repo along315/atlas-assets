@@ -6,10 +6,10 @@ from collections import Counter
 from typing import Iterator
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text, union_all
 from sqlalchemy.orm import Session
 
-from .asset_ai import LOCAL_MODEL, embedding_model
+from .asset_config import LOCAL_MODEL, embedding_model, production
 from .asset_models import Asset, DIMENSIONS
 from .core import Actor
 
@@ -38,9 +38,9 @@ def ranked_sql(shop_id: str, product_id: str, model: str, kind: str, query: list
     column = Asset.manual_embedding if manual else Asset.embedding
     distance = column.cosine_distance(query)
     # PostgreSQL 需按原始距离升序加 LIMIT 才能使用余弦 HNSW，不能在排序表达式里改成 1-distance。
-    return select(Asset, distance).where(
+    return select(Asset, distance.label("distance")).where(
         Asset.shop_id == shop_id, Asset.product_id == product_id, Asset.model == model,
-        Asset.status == "approved", Asset.kind == kind,
+        Asset.status == "approved", Asset.kind == kind, func.lower(Asset.source) != "synthetic" if production() else True,
     ).order_by(distance).limit(limit)
 
 
@@ -50,6 +50,7 @@ def sqlite_candidates(session: Session, shop_id: str, product_id: str, model: st
     column = Asset.manual_embedding if manual else Asset.embedding
     stmt = select(Asset, column).where(
         Asset.shop_id == shop_id, Asset.product_id == product_id, Asset.model == model, Asset.status == "approved",
+        func.lower(Asset.source) != "synthetic" if production() else True,
     ).execution_options(yield_per=64)
     for asset, vector in session.execute(stmt):
         if len(vector) != DIMENSIONS:
@@ -66,11 +67,12 @@ def candidates(session: Session, me: Actor, product_id: str, query: list[float],
         # 本事务内允许过滤后继续扫描，防止其他租户或大量同类素材挤掉小店和文字候选。
         session.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
         session.execute(text("SET LOCAL hnsw.ef_search = 100"))
-        found = []
-        for kind in THRESHOLDS:
-            stmt = ranked_sql(me.shop_id, product_id, model, kind, query, max(32, limit), manual)
-            found.extend((distance - 1, asset.id, asset) for asset, distance in session.execute(stmt) if distance is not None)
-        return sorted(found)
+        # 三个并列的有界索引扫描共用一个语句快照，撤回或更换商品时不会混入另一时点的授权。
+        scans = [ranked_sql(me.shop_id, product_id, model, kind, query, max(32, limit), manual)
+                 for kind in THRESHOLDS]
+        stmt = select(Asset, scans[0].selected_columns.distance).from_statement(union_all(*scans))
+        return sorted((distance - 1, asset.id, asset) for asset, distance in session.execute(stmt)
+                      if distance is not None and math.isfinite(distance))
     pools: dict[str, list] = {kind: [] for kind in THRESHOLDS}
     # 小库流式精确计算，按模态分别保留前 K，限制 Python 工作集并避免大量图片挤掉可信文字。
     for row in sqlite_candidates(session, me.shop_id, product_id, model, query, manual):
